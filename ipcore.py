@@ -8,11 +8,13 @@ import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from logging.handlers import RotatingFileHandler
 
 import requests
@@ -349,16 +351,48 @@ def make_state(ip=None, location=None):
     }
 
 
+def network_signature():
+    """A cheap fingerprint of 'the way this PC reaches the internet'.
+
+    It changes when a VPN adapter appears/disappears, a network goes up/down, an address changes,
+    or the Windows proxy setting is switched (proxy-style VPNs). The monitor watches it every
+    second and checks the IP at once when it changes, instead of waiting for the next timer.
+    """
+    parts = []
+    try:
+        import psutil
+        stats = psutil.net_if_stats()
+        for name, addrs in sorted(psutil.net_if_addrs().items()):
+            st = stats.get(name)
+            found = tuple(sorted(
+                a.address for a in addrs
+                if a.family in (socket.AF_INET, socket.AF_INET6)
+                and not a.address.lower().startswith("fe80")))
+            parts.append((name, bool(st and st.isup), found))
+    except Exception:
+        pass
+    try:
+        parts.append(tuple(sorted(urllib.request.getproxies().items())))
+    except Exception:
+        pass
+    return tuple(parts)
+
+
 class IPMonitor(threading.Thread):
     """Checks the public IP regularly and reports changes through on_update(state)."""
 
-    def __init__(self, on_update, interval_fn, fetch_ip=fetch_public_ip, lookup=lookup_location, fetch_all=None):
+    TICK = 1.0                       # how often the loop looks at the clock and the network
+    CHANGE_RECHECKS = (0.5, 2.5, 6)  # seconds after a network change at which the IP is checked again
+
+    def __init__(self, on_update, interval_fn, fetch_ip=fetch_public_ip, lookup=lookup_location, fetch_all=None,
+                 signature_fn=None):
         super().__init__(daemon=True, name="ip-monitor")
         self._on_update = on_update
         self._interval_fn = interval_fn
         self._fetch_ip = fetch_ip
         self._lookup = lookup
         self._fetch_all = fetch_all      # optional: one request that gives (ip, location) together
+        self._signature_fn = signature_fn  # optional: notices network changes (VPN on/off) at once
         self._stop_evt = threading.Event()
         self._wake = threading.Event()
         self._force = False
@@ -405,19 +439,40 @@ class IPMonitor(threading.Thread):
             self._last_state = state
             self._on_update(state)
 
+    def _signature(self):
+        if self._signature_fn is None:
+            return None
+        try:
+            return self._signature_fn()
+        except Exception:
+            return None
+
     def run(self):
+        last_sig = self._signature()
+        due = 0.0        # when the regular check is next due (0 = right away)
+        extra = []       # follow-up checks after a network change (the route needs a moment to settle)
         while not self._stop_evt.is_set():
-            force, self._force = self._force, False
-            try:
-                self.poll_once(force)
-            except Exception:
-                log.exception("Unexpected error while checking the IP")
-            try:
-                wait = max(5, int(self._interval_fn()))
-            except Exception:
-                wait = 10
-            self._wake.wait(timeout=wait)
+            now = time.monotonic()
+            if self._force or now >= due or (extra and now >= extra[0]):
+                force, self._force = self._force, False
+                extra = [t for t in extra if t > now]
+                started = time.monotonic()
+                try:
+                    self.poll_once(force)
+                except Exception:
+                    log.exception("Unexpected error while checking the IP")
+                try:
+                    wait = max(5, int(self._interval_fn()))
+                except Exception:
+                    wait = 10
+                due = started + wait     # the time a check takes no longer adds to the wait
+            self._wake.wait(timeout=self.TICK)
             self._wake.clear()
+            sig = self._signature()
+            if sig != last_sig:
+                last_sig = sig
+                t = time.monotonic()
+                extra = [t + d for d in self.CHANGE_RECHECKS]
 
 
 # --------------------------------------------------------------------------

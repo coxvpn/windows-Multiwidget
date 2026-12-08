@@ -1,3 +1,4 @@
+import time
 import json
 import os
 import tempfile
@@ -605,6 +606,28 @@ class CombinedLookupTests(unittest.TestCase):
         http = FakeHttp({"https://b": FakeResponse(text="9.9.9.9")})
         self.assertEqual(ipcore.fetch_public_ip_fast(http, ["https://a", "https://b"]), "9.9.9.9")
         self.assertIsNone(ipcore.fetch_public_ip_fast(FakeHttp({}), ["https://a"]))
+
+
+class NetworkChangeTests(unittest.TestCase):
+    def test_network_change_triggers_immediate_check(self):
+        polls, sig = [], ["a"]
+        mon = ipcore.IPMonitor(lambda s: None, lambda: 1000, fetch_ip=lambda: polls.append(1) or "1.1.1.1",
+                               lookup=lambda ip: {"country": "X", "code": "XX"}, signature_fn=lambda: sig[0])
+        mon.TICK = 0.05
+        mon.CHANGE_RECHECKS = (0.1,)
+        mon.start()
+        try:
+            time.sleep(0.3)
+            before = len(polls)
+            sig[0] = "b"                      # e.g. the VPN was switched on
+            time.sleep(0.5)
+            self.assertGreater(len(polls), before)   # checked long before the 1000 s timer
+        finally:
+            mon.stop()
+            mon.join(2)
+
+    def test_signature_is_comparable(self):
+        self.assertEqual(ipcore.network_signature() == ipcore.network_signature(), True)
 
 
 if __name__ == "__main__":

@@ -350,6 +350,7 @@ class App:
             interval_fn=lambda: self.settings.get("interval"),
             fetch_all=ipcore.fetch_ip_with_location,           # one request, like the original program
             fetch_ip=ipcore.fetch_public_ip_fast,              # fallback: all sources at once
+            signature_fn=ipcore.network_signature,             # VPN / proxy switched -> check at once
         )
         self.monitor.start()
         self.weather_monitor = ipcore.WeatherMonitor(
