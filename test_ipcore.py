@@ -569,5 +569,43 @@ class FirstRunDefaultTests(unittest.TestCase):
         self.assertFalse(ipcore._validate("city_auto", False))
 
 
+class CombinedLookupTests(unittest.TestCase):
+    GOOD = {"status": "success", "query": "1.2.3.4", "country": "Iran", "countryCode": "IR",
+            "city": "Tehran", "isp": "X", "lat": 35.7, "lon": 51.4}
+
+    def test_one_request_gives_ip_and_location(self):
+        http = FakeHttp({ipcore.COMBINED_URL: FakeResponse(self.GOOD)})
+        ip, loc = ipcore.fetch_ip_with_location(http)
+        self.assertEqual(ip, "1.2.3.4")
+        self.assertEqual(loc["code"], "IR")
+        self.assertEqual(len(http.calls), 1)
+
+    def test_failure_returns_none(self):
+        self.assertIsNone(ipcore.fetch_ip_with_location(FakeHttp({})))
+
+    def test_monitor_uses_single_request_and_skips_second_step(self):
+        states = []
+        def boom(*a):
+            raise AssertionError("two-step path must not run")
+        mon = ipcore.IPMonitor(states.append, lambda: 10, fetch_ip=boom, lookup=boom,
+                               fetch_all=lambda: ("1.2.3.4", {"country": "Iran", "code": "IR"}))
+        mon.poll_once()
+        self.assertEqual(states[-1]["ip"], "1.2.3.4")
+        self.assertTrue(states[-1]["located"])
+
+    def test_monitor_falls_back_when_combined_fails(self):
+        states = []
+        mon = ipcore.IPMonitor(states.append, lambda: 10, fetch_ip=lambda: "5.6.7.8",
+                               lookup=lambda ip: {"country": "Iran", "code": "IR"},
+                               fetch_all=lambda: None)
+        mon.poll_once()
+        self.assertEqual(states[-1]["ip"], "5.6.7.8")
+
+    def test_parallel_ip_fallback_takes_first_good_answer(self):
+        http = FakeHttp({"https://b": FakeResponse(text="9.9.9.9")})
+        self.assertEqual(ipcore.fetch_public_ip_fast(http, ["https://a", "https://b"]), "9.9.9.9")
+        self.assertIsNone(ipcore.fetch_public_ip_fast(FakeHttp({}), ["https://a"]))
+
+
 if __name__ == "__main__":
     unittest.main()

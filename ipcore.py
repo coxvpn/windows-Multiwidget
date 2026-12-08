@@ -24,6 +24,7 @@ APP_NAME = "Mostafa MultiWidget"
 LEGACY_STARTUP_NAMES = ("MyIP Widget", "Mostafa-IP-Widget")  # older versions used this name in the Windows start-up list
 APP_DIR_NAME = "MyIPWidget"
 REQUEST_TIMEOUT = 6
+FAST_TIMEOUT = (3, 4)  # (connect, read) for the quick one-request IP check
 OFFLINE_AFTER_FAILURES = 2  # consecutive failed checks before showing "No Internet"
 
 HEADERS = {"User-Agent": f"Mostafa-MultiWidget/{__version__}", "Connection": "close"}  # no kept-open sockets
@@ -67,7 +68,7 @@ DEFAULT_SETTINGS = {
     "x": None,
     "y": None,
     "opacity": 0.7,
-    "interval": 10,
+    "interval": 5,
     "show_details": True,
     "pinned": False,   # False: pop-up from the tray icon; True: stays on the desktop
     "show_speed": True,
@@ -274,6 +275,58 @@ def lookup_location(ip, http=requests, sources=None):
     return None
 
 
+# One request for everything (same call the original program made): ip-api returns the IP, the
+# country and the city together, so the flag appears after ONE round trip instead of two.
+COMBINED_URL = "http://ip-api.com/json/?fields=status,query,country,countryCode,city,isp,lat,lon"
+
+
+def fetch_ip_with_location(http=requests, url=COMBINED_URL):
+    """(ip, location) from a single request, or None if it did not work.
+
+    The caller falls back to the slower two-step way (IP first, details after) on None.
+    """
+    try:
+        resp = http.get(url, timeout=FAST_TIMEOUT, headers=HEADERS)
+        resp.raise_for_status()
+        data = resp.json()
+        info = _from_ip_api(data)
+        ip = _parse_ip(data.get("query"))
+        if info["country"] or info["code"]:
+            return ip, info
+    except Exception as exc:
+        log.debug("Combined IP lookup failed: %s", exc)
+    return None
+
+
+def fetch_public_ip_fast(http=requests, endpoints=None):
+    """Like fetch_public_ip, but asks every source at once and takes the first good answer.
+
+    One slow or blocked source can no longer hold the others up (before: up to 4 x 6 seconds).
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    urls = list(endpoints or IP_ENDPOINTS)
+
+    def one(url):
+        resp = http.get(url, timeout=FAST_TIMEOUT, headers=HEADERS)
+        resp.raise_for_status()
+        if "json" in url:
+            data = resp.json()
+            return _parse_ip(data.get("ip") or data.get("query") or "")
+        return _parse_ip(resp.text)
+
+    pool = ThreadPoolExecutor(max_workers=len(urls))
+    try:
+        futures = [pool.submit(one, url) for url in urls]
+        for done in as_completed(futures):
+            try:
+                return done.result()
+            except Exception as exc:
+                log.debug("IP source failed: %s", exc)
+    finally:
+        pool.shutdown(wait=False)   # do not wait for the slow ones
+    return None
+
+
 # --------------------------------------------------------------------------
 # Background monitor
 # --------------------------------------------------------------------------
@@ -299,12 +352,13 @@ def make_state(ip=None, location=None):
 class IPMonitor(threading.Thread):
     """Checks the public IP regularly and reports changes through on_update(state)."""
 
-    def __init__(self, on_update, interval_fn, fetch_ip=fetch_public_ip, lookup=lookup_location):
+    def __init__(self, on_update, interval_fn, fetch_ip=fetch_public_ip, lookup=lookup_location, fetch_all=None):
         super().__init__(daemon=True, name="ip-monitor")
         self._on_update = on_update
         self._interval_fn = interval_fn
         self._fetch_ip = fetch_ip
         self._lookup = lookup
+        self._fetch_all = fetch_all      # optional: one request that gives (ip, location) together
         self._stop_evt = threading.Event()
         self._wake = threading.Event()
         self._force = False
@@ -324,6 +378,14 @@ class IPMonitor(threading.Thread):
 
     # -- work -------------------------------------------------------------
     def poll_once(self, force=False):
+        if self._fetch_all is not None:
+            combined = self._fetch_all()
+            if combined:
+                ip, location = combined
+                self._failures = 0
+                self._ip, self._location = ip, location
+                self._emit(make_state(ip, location), force)
+                return
         ip = self._fetch_ip()
         if ip is None:
             self._failures += 1

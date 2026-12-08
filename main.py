@@ -348,6 +348,8 @@ class App:
         self.monitor = IPMonitor(
             on_update=lambda state: self.post("data", state),
             interval_fn=lambda: self.settings.get("interval"),
+            fetch_all=ipcore.fetch_ip_with_location,           # one request, like the original program
+            fetch_ip=ipcore.fetch_public_ip_fast,              # fallback: all sources at once
         )
         self.monitor.start()
         self.weather_monitor = ipcore.WeatherMonitor(
