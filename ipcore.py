@@ -79,6 +79,8 @@ DEFAULT_SETTINGS = {
     "show_strip": True,     # the small always-visible bar beside the clock
     "strip_embed": True,    # Windows 10: build the bar into the taskbar itself (falls back to a floating bar)
     "show_rate": True,      # the dollar rate (Toman)
+    "show_ping": True,      # response time of the connection (ms)
+    "notify_change": True,  # a notification when the IP (or its country) changes
     "rate_api_key": "",     # optional: key of a second price service (used only when the first source fails)
     "city_auto": True,      # find the city by itself (from the IP) while no city has been chosen
     "strip_x": None,
@@ -104,7 +106,7 @@ def _validate(key, value):
         if key == "interval":
             return min(300, max(5, int(value)))
         if key in ("show_details", "pinned", "show_speed", "show_usage", "show_weather", "show_strip", "strip_embed",
-                   "show_rate", "city_auto"):
+                   "show_rate", "show_ping", "notify_change", "city_auto"):
             return value if isinstance(value, bool) else default
         if key == "city_name":
             return _clean(value, 60) if isinstance(value, str) else default
@@ -300,6 +302,75 @@ def fetch_ip_with_location(http=requests, url=COMBINED_URL):
     return None
 
 
+def _combined_ip_api(d):
+    return _parse_ip(d.get("query")), _from_ip_api(d)
+
+
+def _combined_ipwho(d):
+    return _parse_ip(d.get("ip")), _from_ipwho(d)
+
+
+def _combined_ipapi_co(d):
+    return _parse_ip(d.get("ip")), _from_ipapi_co(d)
+
+
+# Services that tell the IP *and* the place in one answer, first = the one the original program used.
+COMBINED_SOURCES = [
+    (COMBINED_URL, _combined_ip_api),
+    ("https://ipwho.is/", _combined_ipwho),
+    ("https://ipapi.co/json/", _combined_ipapi_co),
+]
+
+
+class CombinedLookup:
+    """One request for (ip, location), with backup services.
+
+    Normal case: exactly one request per check, to the service that worked last time, so the
+    speed is the same as before and no service gets more requests than before.
+    Only when that service fails, the other ones are asked all at once (first good answer wins),
+    so a blocked or rate-limited service no longer costs seconds of waiting.
+    """
+
+    def __init__(self, http=requests, sources=None):
+        self._http = http
+        self._sources = list(sources or COMBINED_SOURCES)
+        self._preferred = 0
+
+    def _ask(self, index):
+        url, parser = self._sources[index]
+        resp = self._http.get(url, timeout=FAST_TIMEOUT, headers=HEADERS)
+        resp.raise_for_status()
+        ip, info = parser(resp.json())
+        if not (info["country"] or info["code"]):
+            raise ValueError("no location in the answer")
+        return index, ip, info
+
+    def __call__(self):
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        try:
+            index, ip, info = self._ask(self._preferred)
+            return ip, info
+        except Exception as exc:
+            log.debug("Preferred IP service failed: %s", exc)
+        others = [i for i in range(len(self._sources)) if i != self._preferred]
+        if not others:
+            return None
+        pool = ThreadPoolExecutor(max_workers=len(others))
+        try:
+            futures = [pool.submit(self._ask, i) for i in others]
+            for done in as_completed(futures):
+                try:
+                    index, ip, info = done.result()
+                except Exception as exc:
+                    log.debug("Backup IP service failed: %s", exc)
+                    continue
+                self._preferred = index        # keep using the one that works
+                return ip, info
+        finally:
+            pool.shutdown(wait=False)
+        return None
+
+
 def fetch_public_ip_fast(http=requests, endpoints=None):
     """Like fetch_public_ip, but asks every source at once and takes the first good answer.
 
@@ -473,6 +544,76 @@ class IPMonitor(threading.Thread):
                 last_sig = sig
                 t = time.monotonic()
                 extra = [t + d for d in self.CHANGE_RECHECKS]
+
+
+# --------------------------------------------------------------------------
+# Ping (response time)
+# --------------------------------------------------------------------------
+PING_URLS = [
+    "http://cp.cloudflare.com/generate_204",
+    "http://www.gstatic.com/generate_204",
+]
+PING_TIMEOUT = -1       # value reported when nothing answered
+
+
+def measure_ping(http=requests, urls=None, clock=time.perf_counter):
+    """Milliseconds a tiny web request takes (it follows the system proxy / VPN like the browser), or None."""
+    for url in urls or PING_URLS:
+        try:
+            started = clock()
+            resp = http.get(url, timeout=(3, 3), headers=HEADERS, allow_redirects=False)
+            elapsed = clock() - started
+            if getattr(resp, "status_code", 204) < 500:
+                return max(1, int(round(elapsed * 1000)))
+        except Exception as exc:
+            log.debug("Ping to %s failed: %s", url, exc)
+    return None
+
+
+def format_ping(value, short=False):
+    """None -> '...', PING_TIMEOUT -> 'timeout', 45 -> '45 ms' (long form: 'Ping 45 ms')."""
+    if value is None:
+        text = "..."
+    elif value == PING_TIMEOUT:
+        text = "timeout"
+    else:
+        text = f"{int(value)} ms"
+    return text if short else f"Ping {text}"
+
+
+class PingMonitor(threading.Thread):
+    """Measures the response time every few seconds and reports it through on_update(ms or PING_TIMEOUT)."""
+
+    def __init__(self, on_update, enabled_fn=lambda: True, measure=measure_ping, interval=4):
+        super().__init__(daemon=True, name="ping-monitor")
+        self._on_update = on_update
+        self._enabled_fn = enabled_fn
+        self._measure = measure
+        self._interval = interval
+        self._stop_evt = threading.Event()
+        self._wake = threading.Event()
+
+    def refresh(self):
+        self._wake.set()
+
+    def stop(self):
+        self._stop_evt.set()
+        self._wake.set()
+
+    def poll_once(self):
+        if not self._enabled_fn():
+            return
+        ms = self._measure()
+        self._on_update(PING_TIMEOUT if ms is None else ms)
+
+    def run(self):
+        while not self._stop_evt.is_set():
+            try:
+                self.poll_once()
+            except Exception:
+                log.exception("Unexpected error while measuring the ping")
+            self._wake.wait(timeout=self._interval)
+            self._wake.clear()
 
 
 # --------------------------------------------------------------------------

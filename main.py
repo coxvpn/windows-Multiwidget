@@ -319,6 +319,10 @@ class App:
         self.weather = None          # {'temp': .., 'code': ..} once known
         self.rate = ipcore.load_cached_rate()   # dollar rate as digits: the saved one until a new one is read
         self._city_dlg = None
+        self.ping = None             # milliseconds, ipcore.PING_TIMEOUT, or None before the first reading
+        self._known_ip = None        # the last IP we saw online (to tell when it changes)
+        self._known_country = ""
+        self._known_code = ""
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -348,7 +352,7 @@ class App:
         self.monitor = IPMonitor(
             on_update=lambda state: self.post("data", state),
             interval_fn=lambda: self.settings.get("interval"),
-            fetch_all=ipcore.fetch_ip_with_location,           # one request, like the original program
+            fetch_all=ipcore.CombinedLookup(),                 # one request, like the original (+ backup services)
             fetch_ip=ipcore.fetch_public_ip_fast,              # fallback: all sources at once
             signature_fn=ipcore.network_signature,             # VPN / proxy switched -> check at once
         )
@@ -365,6 +369,11 @@ class App:
             save=ipcore.save_cached_rate,
         )
         self.rate_monitor.start()
+        self.ping_monitor = ipcore.PingMonitor(
+            on_update=lambda ms: self.post("ping", ms),
+            enabled_fn=lambda: self.settings.get("show_ping"),
+        )
+        self.ping_monitor.start()
         self.root.after(100, self._process_queue)
         self.speed.update()  # first reading; real speeds appear a second later
         self.root.after(1000, self._speed_tick)
@@ -448,6 +457,12 @@ class App:
         else:
             self.rate_lbl.grid_remove()
 
+        self.ping_lbl.config(text=ipcore.format_ping(self.ping))
+        if self.settings.get("show_ping"):
+            self.ping_lbl.grid()
+        else:
+            self.ping_lbl.grid_remove()
+
         if show_weather or show_speed or show_usage:
             self.info.grid()
         else:
@@ -485,11 +500,14 @@ class App:
                                   text=self._usage_line, **info_args)
         self.rate_lbl = tk.Label(self.info, fg=self.fg, font=("Segoe UI", 9),
                                  text=ipcore.format_rate(self.rate), **info_args)
+        self.ping_lbl = tk.Label(self.info, fg=self.fg, font=("Segoe UI", 9),
+                                 text=ipcore.format_ping(self.ping), **info_args)
         self.weather_lbl.grid(row=0, column=0, sticky="w")
         self.weather_city_lbl.grid(row=1, column=0, sticky="w")
         self.speed_lbl.grid(row=2, column=0, sticky="w", pady=(4, 0))
         self.usage_lbl.grid(row=3, column=0, sticky="w", pady=(2, 0))
         self.rate_lbl.grid(row=4, column=0, sticky="w", pady=(2, 0))
+        self.ping_lbl.grid(row=5, column=0, sticky="w", pady=(2, 0))
         self.flag_lbl.grid(row=0, column=0)
         self.info.grid(row=0, column=1, padx=(10, 0))
 
@@ -509,7 +527,7 @@ class App:
 
         # Not bound on the root window itself: its events would fire twice.
         for widget in (self.frame, self.top, self.info, self.flag_lbl, self.weather_lbl,
-                       self.weather_city_lbl, self.speed_lbl, self.usage_lbl, self.rate_lbl, self.country_lbl,
+                       self.weather_city_lbl, self.speed_lbl, self.usage_lbl, self.rate_lbl, self.ping_lbl, self.country_lbl,
                        self.ip_lbl, self.detail_lbl, self.credit_lbl):
             widget.bind("<ButtonPress-1>", self._drag_start)
             widget.bind("<B1-Motion>", self._drag_move)
@@ -530,6 +548,8 @@ class App:
         self.speed_var = tk.BooleanVar(value=self.settings.get("show_speed"))
         self.usage_var = tk.BooleanVar(value=self.settings.get("show_usage"))
         self.rate_var = tk.BooleanVar(value=self.settings.get("show_rate"))
+        self.ping_var = tk.BooleanVar(value=self.settings.get("show_ping"))
+        self.notify_var = tk.BooleanVar(value=self.settings.get("notify_change"))
         self.strip_var = tk.BooleanVar(value=self.settings.get("show_strip"))
         self.embed_var = tk.BooleanVar(value=self.settings.get("strip_embed"))
         self.pin_var = tk.BooleanVar(value=self.pinned)
@@ -549,6 +569,10 @@ class App:
                                   command=lambda: self._toggle_option("show_usage", self.usage_var))
         self.menu.add_checkbutton(label="Bar: show dollar rate", variable=self.rate_var,
                                   command=lambda: self._toggle_option("show_rate", self.rate_var))
+        self.menu.add_checkbutton(label="Bar: show ping", variable=self.ping_var,
+                                  command=lambda: self._toggle_option("show_ping", self.ping_var))
+        self.menu.add_checkbutton(label="Notify when the IP changes", variable=self.notify_var,
+                                  command=lambda: self._toggle_option("notify_change", self.notify_var))
         self.menu.add_checkbutton(label="Show bar beside the clock", variable=self.strip_var,
                                   command=lambda: self._toggle_option("show_strip", self.strip_var))
         if ipcore.IS_WINDOWS:
@@ -681,6 +705,8 @@ class App:
             self.weather_monitor.refresh()
         if key == "show_rate" and var.get():
             self.rate_monitor.refresh()
+        if key == "show_ping" and var.get():
+            self.ping_monitor.refresh()
         self._refresh_info()
         self._apply_tray_title()
         self._strip_w = 0          # let the bar shrink / grow to the new content
@@ -705,6 +731,7 @@ class App:
         """Flips one of the on/off choices (used by the tray menu)."""
         var = {"show_weather": self.weather_var, "show_speed": self.speed_var,
                "show_usage": self.usage_var, "show_rate": self.rate_var,
+               "show_ping": self.ping_var, "notify_change": self.notify_var,
                "show_strip": self.strip_var, "strip_embed": self.embed_var}.get(key)
         if var is None:
             return
@@ -737,7 +764,9 @@ class App:
         self.strip_speed = tk.Label(self.strip_box, font=("Segoe UI", 9), width=10, height=2, **label_args)
         self.strip_usage = tk.Label(self.strip_box, font=("Segoe UI", 9), width=11, height=2, **label_args)
         self.strip_rate = tk.Label(self.strip_box, font=("Segoe UI", 10), width=9, **label_args)
-        self.strip_labels = (self.strip_weather, self.strip_speed, self.strip_usage, self.strip_rate)
+        self.strip_ping = tk.Label(self.strip_box, font=("Segoe UI", 10), width=8, **label_args)
+        self.strip_labels = (self.strip_weather, self.strip_speed, self.strip_usage, self.strip_rate,
+                             self.strip_ping)
         # no flag here: the tray icon already shows it
         for widget in (self.strip, self.strip_box) + self.strip_labels:
             widget.bind("<ButtonPress-1>", self._strip_press)
@@ -773,8 +802,8 @@ class App:
         return f"{mb:.1f} M/s" if mb < 100 else f"{int(mb)} M/s"
 
     def _strip_texts(self):
-        """The four pieces of the bar; None means 'not shown'."""
-        weather = speed = usage = rate = None
+        """The five pieces of the bar; None means 'not shown'."""
+        weather = speed = usage = rate = ping = None
         if self.settings.get("show_weather") and self._weather_wanted():
             weather = (f"{ipcore.weather_symbol(self.weather['code'])} "
                        f"{ipcore.format_temp(self.weather['temp'])}") if self.weather else "..."
@@ -786,7 +815,9 @@ class App:
                      f"\u2191 {ipcore.format_bytes(self.usage.up)}")
         if self.settings.get("show_rate"):
             rate = ipcore.format_rate(self.rate)
-        return weather, speed, usage, rate
+        if self.settings.get("show_ping"):
+            ping = ipcore.format_ping(self.ping, short=True)
+        return weather, speed, usage, rate, ping
 
     def _refresh_strip(self):
         if self.closing:
@@ -799,7 +830,7 @@ class App:
         changed = False
         texts = self._strip_texts()
         if texts != self._strip_shown:
-            shown = self._strip_shown or (None, None, None, None)
+            shown = self._strip_shown or (None, None, None, None, None)
             self._strip_shown = texts
             changed = [t is None for t in texts] != [t is None for t in shown]
             if changed:          # a different set of parts: lay them out again, in order
@@ -1208,6 +1239,34 @@ class App:
         if self._is_visible() and not self.pinned:
             self._place_window()  # the height may have changed
 
+    def _notify_change(self, state):
+        """A notification when the IP changes (and a stronger one when the country changes)."""
+        if not state.get("online") or not state.get("ip"):
+            return              # offline for a moment: nothing to compare
+        old_ip, old_country, old_code = self._known_ip, self._known_country, self._known_code
+        self._known_ip = state["ip"]
+        self._known_country = state.get("country") or old_country
+        self._known_code = state.get("code") or old_code
+        if old_ip is None or old_ip == state["ip"]:
+            return              # the first reading, or nothing changed
+        self.ping_monitor.refresh()      # the route changed: measure again at once
+        if not self.settings.get("notify_change"):
+            return
+        new_country = state.get("country") or ""
+        country_changed = bool(old_code and state.get("code") and old_code != state["code"])
+        if country_changed:
+            title = "Country changed"
+            body = f"{old_country or old_code} \u2192 {new_country or state['code']}\n{state['ip']}"
+        else:
+            title = "IP changed"
+            body = f"{state['ip']}" + (f"  ({new_country})" if new_country else "")
+        self._flash("IP changed!")
+        if self.tray:
+            try:
+                self.tray.notify(body, title)
+            except Exception:
+                ipcore.log.exception("Could not show the notification")
+
     def copy_ip(self):
         ip = self.state.get("ip")
         if not ip:
@@ -1248,6 +1307,10 @@ class App:
                      checked=lambda item: bool(self.settings.get("show_usage"))),
             MenuItem("Bar: show dollar rate", lambda icon, item: self.post("opt", "show_rate"),
                      checked=lambda item: bool(self.settings.get("show_rate"))),
+            MenuItem("Bar: show ping", lambda icon, item: self.post("opt", "show_ping"),
+                     checked=lambda item: bool(self.settings.get("show_ping"))),
+            MenuItem("Notify when the IP changes", lambda icon, item: self.post("opt", "notify_change"),
+                     checked=lambda item: bool(self.settings.get("notify_change"))),
             MenuItem("Choose city for weather...", lambda icon, item: self.post("city")),
             MenuItem("Detect my city automatically", lambda icon, item: self.post("detect")),
             MenuItem("Check for updates", lambda icon, item: self.post("about", True)),
@@ -1290,6 +1353,8 @@ class App:
                          f"{ipcore.format_temp(self.weather['temp'])}  {self.settings.get('city_name')}")
         lines.append(self._speed_line)
         lines.append(self._usage_line)
+        if self.settings.get("show_ping") and self.ping is not None:
+            lines.append(ipcore.format_ping(self.ping))
         title = "\n".join(lines)[:127]  # Windows allows at most 127 characters
         if title == self._tray_title_shown:
             return
@@ -1327,6 +1392,12 @@ class App:
             self.state, self.checking = payload, False
             self._render()
             self._auto_city(payload)
+            self._notify_change(payload)
+        elif kind == "ping":
+            self.ping = payload
+            self._refresh_info()
+            self._apply_tray_title()
+            self._refresh_strip()
         elif kind == "weather":
             # a failed lookup keeps the old temperature; "no city" clears it
             if payload is not None or not self._weather_wanted():
@@ -1378,6 +1449,7 @@ class App:
         self.monitor.stop()
         self.weather_monitor.stop()
         self.rate_monitor.stop()
+        self.ping_monitor.stop()
         if self.tray:
             try:
                 self.tray.stop()

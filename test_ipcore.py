@@ -630,5 +630,67 @@ class NetworkChangeTests(unittest.TestCase):
         self.assertEqual(ipcore.network_signature() == ipcore.network_signature(), True)
 
 
+class BackupSourceTests(unittest.TestCase):
+    IPAPI = {"status": "success", "query": "1.2.3.4", "country": "Iran", "countryCode": "IR", "city": "Tehran", "isp": "A"}
+    IPWHO = {"success": True, "ip": "5.6.7.8", "country": "Germany", "country_code": "DE", "city": "Berlin",
+             "connection": {"isp": "B"}}
+
+    def test_primary_only_one_request(self):
+        http = FakeHttp({ipcore.COMBINED_URL: FakeResponse(self.IPAPI)})
+        ip, loc = ipcore.CombinedLookup(http)()
+        self.assertEqual((ip, loc["code"]), ("1.2.3.4", "IR"))
+        self.assertEqual(len(http.calls), 1)
+
+    def test_backup_used_when_primary_fails_and_then_remembered(self):
+        http = FakeHttp({"https://ipwho.is/": FakeResponse(self.IPWHO)})
+        lookup = ipcore.CombinedLookup(http)
+        ip, loc = lookup()
+        self.assertEqual((ip, loc["code"]), ("5.6.7.8", "DE"))
+        http.calls.clear()
+        lookup()
+        self.assertEqual(http.calls, ["https://ipwho.is/"])     # now it goes straight to the one that works
+
+    def test_all_fail_returns_none(self):
+        self.assertIsNone(ipcore.CombinedLookup(FakeHttp({}))())
+
+    def test_bad_answer_is_not_accepted(self):
+        http = FakeHttp({ipcore.COMBINED_URL: FakeResponse({"status": "fail"})})
+        self.assertIsNone(ipcore.CombinedLookup(http)())
+
+
+class PingTests(unittest.TestCase):
+    def test_measure_and_format(self):
+        ticks = iter([10.0, 10.045])
+        http = FakeHttp({"http://x": FakeResponse(text="")})
+        http.answers["http://x"].status_code = 204
+        ms = ipcore.measure_ping(http, ["http://x"], clock=lambda: next(ticks))
+        self.assertEqual(ms, 45)
+        self.assertEqual(ipcore.format_ping(45), "Ping 45 ms")
+        self.assertEqual(ipcore.format_ping(45, short=True), "45 ms")
+        self.assertEqual(ipcore.format_ping(ipcore.PING_TIMEOUT, short=True), "timeout")
+        self.assertEqual(ipcore.format_ping(None, short=True), "...")
+
+    def test_unreachable_is_none(self):
+        self.assertIsNone(ipcore.measure_ping(FakeHttp({}), ["http://x", "http://y"]))
+
+    def test_monitor_reports_and_respects_switch(self):
+        got, on = [], [True]
+        mon = ipcore.PingMonitor(got.append, enabled_fn=lambda: on[0], measure=lambda: 30)
+        mon.poll_once()
+        on[0] = False
+        mon.poll_once()
+        self.assertEqual(got, [30])
+        on[0] = True
+        mon._measure = lambda: None
+        mon.poll_once()
+        self.assertEqual(got, [30, ipcore.PING_TIMEOUT])
+
+    def test_new_settings_are_booleans(self):
+        self.assertIs(ipcore.DEFAULT_SETTINGS["show_ping"], True)
+        self.assertIs(ipcore.DEFAULT_SETTINGS["notify_change"], True)
+        self.assertEqual(ipcore._validate("show_ping", "yes"), True)   # invalid -> default
+        self.assertEqual(ipcore._validate("notify_change", False), False)
+
+
 if __name__ == "__main__":
     unittest.main()
