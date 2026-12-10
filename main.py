@@ -37,6 +37,7 @@ IMG_DIR = resource_path(os.path.join("assets", "images"))
 FLAG_DIR = os.path.join(IMG_DIR, "flags")
 GLOBE_ICON = os.path.join(IMG_DIR, "globe.png")          # checking / unknown country
 OFFLINE_ICON = os.path.join(IMG_DIR, "no_internet.png")  # no connection
+PIRATE_ICON = os.path.join(IMG_DIR, "pirate_flag.png")   # a new IP: the country is still being decided
 ICON_FILE = os.path.join(IMG_DIR, "icon.ico")
 
 FLAG_SIZE = 56
@@ -355,6 +356,7 @@ class App:
             fetch_all=ipcore.CombinedLookup(),                 # one request, like the original (+ backup services)
             fetch_ip=ipcore.fetch_public_ip_fast,              # fallback: all sources at once
             signature_fn=ipcore.network_signature,             # VPN / proxy switched -> check at once
+            voter=ipcore.LocationVoter(),                      # country by vote, like the Android app
         )
         self.monitor.start()
         self.weather_monitor = ipcore.WeatherMonitor(
@@ -1214,6 +1216,9 @@ class App:
         if self.checking:
             country, ip, detail = "Checking...", "", ""
             image = load_icon(GLOBE_ICON)
+        elif state.get("locating"):
+            country, ip, detail = "Checking location...", state["ip"], ""
+            image = load_icon(PIRATE_ICON)       # the sign: wait, the real flag is coming
         elif not state["online"]:
             country, ip, detail = "No Internet", "", ""
             image = load_icon(OFFLINE_ICON)
@@ -1241,8 +1246,8 @@ class App:
 
     def _notify_change(self, state):
         """A notification when the IP changes (and a stronger one when the country changes)."""
-        if not state.get("online") or not state.get("ip"):
-            return              # offline for a moment: nothing to compare
+        if not state.get("online") or not state.get("ip") or state.get("locating"):
+            return              # offline for a moment, or the country is not decided yet
         old_ip, old_country, old_code = self._known_ip, self._known_country, self._known_code
         self._known_ip = state["ip"]
         self._known_country = state.get("country") or old_country
