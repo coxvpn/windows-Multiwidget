@@ -7,7 +7,6 @@ import ipaddress
 import json
 import logging
 import os
-import queue
 import re
 import socket
 import subprocess
@@ -16,9 +15,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from collections import Counter
 from logging.handlers import RotatingFileHandler
-from urllib.parse import urlparse
 
 import requests
 
@@ -83,7 +80,6 @@ DEFAULT_SETTINGS = {
     "strip_embed": True,    # Windows 10: build the bar into the taskbar itself (falls back to a floating bar)
     "show_rate": True,      # the dollar rate (Toman)
     "show_ping": True,      # response time of the connection (ms)
-    "notify_change": True,  # a notification when the IP (or its country) changes
     "rate_api_key": "",     # optional: key of a second price service (used only when the first source fails)
     "city_auto": True,      # find the city by itself (from the IP) while no city has been chosen
     "strip_x": None,
@@ -109,7 +105,7 @@ def _validate(key, value):
         if key == "interval":
             return min(300, max(5, int(value)))
         if key in ("show_details", "pinned", "show_speed", "show_usage", "show_weather", "show_strip", "strip_embed",
-                   "show_rate", "show_ping", "notify_change", "city_auto"):
+                   "show_rate", "show_ping", "city_auto"):
             return value if isinstance(value, bool) else default
         if key == "city_name":
             return _clean(value, 60) if isinstance(value, str) else default
@@ -282,365 +278,38 @@ def lookup_location(ip, http=requests, sources=None):
     return None
 
 
-# One request for everything (same call the original program made): ip-api returns the IP, the
-# country and the city together, so the flag appears after ONE round trip instead of two.
+# One request for everything - exactly what the original program does: ip-api returns the IP,
+# the country and the city together, so the flag appears after ONE round trip.
 COMBINED_URL = "http://ip-api.com/json/?fields=status,query,country,countryCode,city,isp,lat,lon"
+ORIGINAL_TIMEOUT = 5     # seconds, as in the original program
 
 
 def fetch_ip_with_location(http=requests, url=COMBINED_URL):
     """(ip, location) from a single request, or None if it did not work.
 
-    The caller falls back to the slower two-step way (IP first, details after) on None.
+    On None the monitor falls back to the old two-step way (IP first, details after).
     """
     try:
-        resp = http.get(url, timeout=FAST_TIMEOUT, headers=HEADERS)
+        resp = http.get(url, timeout=ORIGINAL_TIMEOUT, headers=HEADERS)
         resp.raise_for_status()
         data = resp.json()
         info = _from_ip_api(data)
         ip = _parse_ip(data.get("query"))
-        if info["country"] or info["code"]:
+        if ip and (info["country"] or info["code"]):
             return ip, info
     except Exception as exc:
         log.debug("Combined IP lookup failed: %s", exc)
     return None
 
 
-def _combined_ip_api(d):
-    return _parse_ip(d.get("query")), _from_ip_api(d)
-
-
-def _combined_ipwho(d):
-    return _parse_ip(d.get("ip")), _from_ipwho(d)
-
-
-def _combined_ipapi_co(d):
-    return _parse_ip(d.get("ip")), _from_ipapi_co(d)
-
-
-# Services that tell the IP *and* the place in one answer, first = the one the original program used.
-COMBINED_SOURCES = [
-    (COMBINED_URL, _combined_ip_api),
-    ("https://ipwho.is/", _combined_ipwho),
-    ("https://ipapi.co/json/", _combined_ipapi_co),
-]
-
-
-class CombinedLookup:
-    """One request for (ip, location), with backup services.
-
-    Normal case: exactly one request per check, to the service that worked last time, so the
-    speed is the same as before and no service gets more requests than before.
-    Only when that service fails, the other ones are asked all at once (first good answer wins),
-    so a blocked or rate-limited service no longer costs seconds of waiting.
-    """
-
-    def __init__(self, http=requests, sources=None):
-        self._http = http
-        self._sources = list(sources or COMBINED_SOURCES)
-        self._preferred = 0
-
-    def _ask(self, index):
-        url, parser = self._sources[index]
-        resp = self._http.get(url, timeout=FAST_TIMEOUT, headers=HEADERS)
-        resp.raise_for_status()
-        ip, info = parser(resp.json())
-        if not (info["country"] or info["code"]):
-            raise ValueError("no location in the answer")
-        return index, ip, dict(info, source=urlparse(url).hostname)
-
-    def __call__(self):
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        try:
-            index, ip, info = self._ask(self._preferred)
-            return ip, info
-        except Exception as exc:
-            log.debug("Preferred IP service failed: %s", exc)
-        others = [i for i in range(len(self._sources)) if i != self._preferred]
-        if not others:
-            return None
-        pool = ThreadPoolExecutor(max_workers=len(others))
-        try:
-            futures = [pool.submit(self._ask, i) for i in others]
-            for done in as_completed(futures):
-                try:
-                    index, ip, info = done.result()
-                except Exception as exc:
-                    log.debug("Backup IP service failed: %s", exc)
-                    continue
-                self._preferred = index        # keep using the one that works
-                return ip, info
-        finally:
-            pool.shutdown(wait=False)
-        return None
-
-
-def fetch_public_ip_fast(http=requests, endpoints=None):
-    """Like fetch_public_ip, but asks every source at once and takes the first good answer.
-
-    One slow or blocked source can no longer hold the others up (before: up to 4 x 6 seconds).
-    """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    urls = list(endpoints or IP_ENDPOINTS)
-
-    def one(url):
-        resp = http.get(url, timeout=FAST_TIMEOUT, headers=HEADERS)
-        resp.raise_for_status()
-        if "json" in url:
-            data = resp.json()
-            return _parse_ip(data.get("ip") or data.get("query") or "")
-        return _parse_ip(resp.text)
-
-    pool = ThreadPoolExecutor(max_workers=len(urls))
-    try:
-        futures = [pool.submit(one, url) for url in urls]
-        for done in as_completed(futures):
-            try:
-                return done.result()
-            except Exception as exc:
-                log.debug("IP source failed: %s", exc)
-    finally:
-        pool.shutdown(wait=False)   # do not wait for the slow ones
-    return None
-
-
-# --------------------------------------------------------------------------
-# Deciding the country (same rule as the Android app)
-# --------------------------------------------------------------------------
-# IP location databases only guess from the address range, and one of them can place an Iranian
-# range abroad. So several are asked: an Iranian operator in the provider field of any of them
-# settles it; otherwise the country most of them agree on wins (a tie: the first one asked).
-IRAN_OPERATOR = re.compile(
-    r"\b(iran|irancell|rightel|shatel|asiatech|parsonline|pars online|mokhaberat|hamrah)\b", re.I)
-
-
-def _from_ipinfo(d):
-    if d.get("error") or d.get("bogon"):
-        raise ValueError("ipinfo.io returned an error")
-    code = _clean_code(d.get("country"))
-    if not code:
-        raise ValueError("no country in the answer")
-    lat = lon = None
-    try:
-        lat, lon = _coords(*str(d.get("loc", "")).split(","))
-    except Exception:
-        pass
-    return {"country": "", "code": code, "city": _clean(d.get("city")),
-            "isp": _clean(d.get("org")), "lat": lat, "lon": lon}
-
-
-def _from_geojs(d):
-    code = _clean_code(d.get("country_code"))
-    if not code:
-        raise ValueError("no country in the answer")
-    lat, lon = _coords(d.get("latitude"), d.get("longitude"))
-    return {"country": _clean(d.get("country")), "code": code, "city": _clean(d.get("city")),
-            "isp": _clean(d.get("organization_name")), "lat": lat, "lon": lon}
-
-
-VOTE_SOURCES = [
-    ("https://ipapi.co/{ip}/json/", _from_ipapi_co),
-    ("https://ipinfo.io/{ip}/json", _from_ipinfo),
-    ("https://get.geojs.io/v1/ip/geo/{ip}.json", _from_geojs),
-]
-
-
-def _self_ipapi_co(d):
-    return _parse_ip(d.get("ip")), _from_ipapi_co(d)
-
-
-def _self_ipinfo(d):
-    return _parse_ip(d.get("ip")), _from_ipinfo(d)
-
-
-def _self_geojs(d):
-    return _parse_ip(d.get("ip")), _from_geojs(d)
-
-
-# The same databases asked about "my own address", so no IP is needed first: all can be asked at once.
-VOTE_SELF_SOURCES = [
-    ("https://ipapi.co/json/", _self_ipapi_co),
-    ("https://ipinfo.io/json", _self_ipinfo),
-    ("https://get.geojs.io/v1/ip/geo.json", _self_geojs),
-]
-
-
-def decide_location(opinions):
-    """One location out of the answers of several databases (see the rule above), or None."""
-    opinions = [o for o in opinions if o]
-    usable = [o for o in opinions if o.get("code")]
-    if not usable:
-        return opinions[0] if opinions else None
-    iranian = next((o for o in usable if IRAN_OPERATOR.search(o.get("isp") or "")), None)
-    if iranian is not None:
-        if iranian["code"] == "IR":
-            return iranian
-        return {"country": "Iran", "code": "IR", "city": "", "isp": iranian.get("isp", ""),
-                "lat": None, "lon": None}
-    votes = Counter(o["code"] for o in usable)
-    most = max(votes.values())
-    chosen = dict(next(o for o in usable if votes[o["code"]] == most))
-    if not chosen.get("country"):          # some databases give only the code: borrow a name
-        chosen["country"] = next((o["country"] for o in usable
-                                  if o["code"] == chosen["code"] and o.get("country")), chosen["code"])
-    return chosen
-
-
-class LocationVoter:
-    """Asks the other databases at the same time and decides; remembers the decision for each IP.
-
-    It stops waiting as soon as the result can no longer change (an Iranian operator was seen, or
-    the first answer is confirmed by a second one), so the usual wait is about one round trip.
-    """
-
-    def __init__(self, http=requests, sources=None, ttl=6 * 3600, wait=6, clock=time.time, self_sources=None):
-        self._http = http
-        self._sources = list(sources or VOTE_SOURCES)
-        self._self_sources = list(self_sources or VOTE_SELF_SOURCES)
-        self._ttl = ttl
-        self._wait = wait
-        self._clock = clock
-        self._cache = {}          # ip -> (time, location)
-
-    def cached(self, ip):
-        entry = self._cache.get(ip)
-        if entry and self._clock() - entry[0] < self._ttl:
-            return entry[1]
-        return None
-
-    def forget(self, ip):
-        self._cache.pop(ip, None)
-
-    def _ask(self, template, parser, ip):
-        resp = self._http.get(template.format(ip=ip), timeout=FAST_TIMEOUT, headers=HEADERS)
-        resp.raise_for_status()
-        info = parser(resp.json())
-        if not info.get("code"):
-            raise ValueError("no country in the answer")
-        return dict(info, source=urlparse(template).hostname)
-
-    @staticmethod
-    def _settled(opinions, first_code):
-        usable = [o for o in opinions if o.get("code")]
-        if any(IRAN_OPERATOR.search(o.get("isp") or "") for o in usable):
-            return True
-        votes = Counter(o["code"] for o in usable)
-        if not votes:
-            return False
-        code, count = votes.most_common(1)[0]
-        # 3 agree: nobody can catch up. 2 agree and the first-asked one is among them: a tie would go to it.
-        return count >= 3 or (count >= 2 and code == first_code)
-
-    def decide_all(self, quick_fn):
-        """Everything at the same moment: the first service (quick_fn -> (ip, location)) and the other
-        databases, all asked about this PC's own address. About one round trip instead of two.
-        Returns (ip, location) or None when nothing answered (then the normal way is used)."""
-        answers = queue.Queue()
-
-        def work(tag, fn):
-            try:
-                answers.put((tag, fn()))
-            except Exception as exc:
-                log.debug("Location source %s failed: %s", tag, exc)
-                answers.put((tag, None))
-
-        def ask_self(template, parser):
-            resp = self._http.get(template, timeout=FAST_TIMEOUT, headers=HEADERS)
-            resp.raise_for_status()
-            ip, info = parser(resp.json())
-            if not (ip and info.get("code")):
-                raise ValueError("no IP or country in the answer")
-            return ip, dict(info, source=urlparse(template).hostname)
-
-        jobs = [("quick", quick_fn)] + [
-            (t, (lambda t=t, p=p: ask_self(t, p))) for t, p in self._self_sources]
-        for tag, fn in jobs:
-            threading.Thread(target=work, args=(tag, fn), daemon=True).start()
-
-        arrived = []                      # (ip, info), the first service always first in the list
-        quick_ip = quick_code = None
-        quick_done = False
-        deadline = time.monotonic() + self._wait
-        for _ in jobs:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                tag, got = answers.get(timeout=remaining)
-            except queue.Empty:
-                break
-            if tag == "quick":
-                quick_done = True
-            if not got or not got[0]:
-                continue
-            ip, info = got
-            if tag == "quick":
-                arrived.insert(0, (ip, info))
-                quick_ip, quick_code = ip, info.get("code")
-            else:
-                arrived.append((ip, info))
-            # only answers about the same address count together (the VPN may switch in between)
-            top_ip = Counter(a[0] for a in arrived).most_common(1)[0][0]
-            if quick_ip and quick_ip in {a[0] for a in arrived}:
-                top_ip = quick_ip
-            same = [a[1] for a in arrived if a[0] == top_ip]
-            if top_ip == quick_ip:
-                first_code = quick_code
-            else:        # the first service failed: the earliest answer takes its place in a tie
-                first_code = same[0].get("code") if quick_done else None
-            if self._settled(same, first_code):
-                break
-        if not arrived:
-            return None
-        top_ip = quick_ip if quick_ip else Counter(a[0] for a in arrived).most_common(1)[0][0]
-        result = decide_location([a[1] for a in arrived if a[0] == top_ip])
-        if result and result.get("code"):
-            self._cache[top_ip] = (self._clock(), result)
-        return top_ip, result
-
-    def decide(self, ip, quick=None):
-        opinions = [quick] if quick and (quick.get("code") or quick.get("country")) else []
-        first_code = quick.get("code") if quick else None
-        skip = quick.get("source") if quick else None
-        todo = [(t, p) for t, p in self._sources if urlparse(t).hostname != skip]
-        answers = queue.Queue()
-
-        def work(template, parser):
-            try:
-                answers.put(self._ask(template, parser, ip))
-            except Exception as exc:
-                log.debug("Location database %s failed: %s", template, exc)
-                answers.put(None)
-
-        for template, parser in todo:
-            threading.Thread(target=work, args=(template, parser), daemon=True).start()
-        deadline = time.monotonic() + self._wait
-        for _ in todo:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                info = answers.get(timeout=remaining)
-            except queue.Empty:
-                break
-            if info:
-                opinions.append(info)
-                if self._settled(opinions, first_code):
-                    break
-        result = decide_location(opinions)
-        if result and result.get("code"):
-            self._cache[ip] = (self._clock(), result)
-        return result
-
-
 # --------------------------------------------------------------------------
 # Background monitor
 # --------------------------------------------------------------------------
-def make_state(ip=None, location=None, locating=False):
+def make_state(ip=None, location=None):
     """The dictionary the user interface displays."""
     if not ip:
         return {"online": False, "ip": "", "country": "", "code": "",
-                "city": "", "isp": "", "lat": None, "lon": None, "located": False,
-                "locating": bool(locating)}   # locating without an IP: the network just changed
+                "city": "", "isp": "", "lat": None, "lon": None, "located": False}
     loc = location or {}
     return {
         "online": True,
@@ -652,7 +321,6 @@ def make_state(ip=None, location=None, locating=False):
         "lat": loc.get("lat"),
         "lon": loc.get("lon"),
         "located": bool(location),
-        "locating": bool(locating),   # the IP is new and the country is still being decided
     }
 
 
@@ -687,19 +355,16 @@ class IPMonitor(threading.Thread):
 
     TICK = 0.5                       # how often the loop looks at the clock and the network
     CHANGE_RECHECKS = (0, 2.5, 6)    # seconds after a network change at which the IP is checked again
-    BURST_GAP = 15                   # at most one all-at-once check this often (the databases limit requests)
-    SIGN_PATIENCE = 8                # seconds the 'deciding' sign may stay when nothing answers
 
-    def __init__(self, on_update, interval_fn, fetch_ip=fetch_public_ip, lookup=lookup_location, fetch_all=None,
-                 signature_fn=None, voter=None):
+    def __init__(self, on_update, interval_fn, fetch_ip=fetch_public_ip, lookup=lookup_location,
+                 fetch_all=None, signature_fn=None):
         super().__init__(daemon=True, name="ip-monitor")
         self._on_update = on_update
         self._interval_fn = interval_fn
         self._fetch_ip = fetch_ip
         self._lookup = lookup
-        self._fetch_all = fetch_all      # optional: one request that gives (ip, location) together
+        self._fetch_all = fetch_all        # one request that gives (ip, location) together
         self._signature_fn = signature_fn  # optional: notices network changes (VPN on/off) at once
-        self._voter = voter              # optional: decides the country by asking several databases
         self._stop_evt = threading.Event()
         self._wake = threading.Event()
         self._force = False
@@ -707,9 +372,6 @@ class IPMonitor(threading.Thread):
         self._location = None
         self._failures = 0
         self._last_state = None
-        self._burst = True               # the next check asks everything at once (start, network change)
-        self._last_burst = -1e9
-        self._sign_deadline = 0.0
 
     # -- control ----------------------------------------------------------
     def refresh(self):
@@ -721,73 +383,28 @@ class IPMonitor(threading.Thread):
         self._wake.set()
 
     # -- work -------------------------------------------------------------
-    def _read(self, force):
-        """(ip, location) as far as one look can tell, or None when there is no connection."""
+    def poll_once(self, force=False):
         if self._fetch_all is not None:
             combined = self._fetch_all()
             if combined:
-                return combined
+                ip, location = combined
+                self._failures = 0
+                self._ip, self._location = ip, location
+                self._emit(make_state(ip, location), force)
+                return
         ip = self._fetch_ip()
         if ip is None:
-            return None
-        if self._voter is not None:
-            if force:
-                self._voter.forget(ip)
-            if self._voter.cached(ip) is not None:
-                return ip, None                  # already decided: no need to ask again
-            return ip, self._lookup(ip)
-        if force or ip != self._ip or self._location is None:
-            self._location = self._lookup(ip)    # the old way: look up only when the IP changed
-        return ip, self._location
-
-    def _burst_once(self, force):
-        """The fast, accurate way: ask every service at the same moment. True when it gave an answer."""
-        if not (self._burst and self._voter is not None and self._fetch_all is not None
-                and hasattr(self._voter, "decide_all")):
-            return False
-        self._burst = False
-        now = time.monotonic()
-        if now - self._last_burst < self.BURST_GAP and not force:
-            return False
-        self._last_burst = now
-        got = self._voter.decide_all(self._fetch_all)
-        if not got:
-            return False
-        ip, location = got
-        self._failures = 0
-        self._ip, self._location = ip, location
-        self._emit(make_state(ip, location), force)
-        return True
-
-    def poll_once(self, force=False):
-        if self._burst_once(force):
-            return
-        result = self._read(force)
-        if result is None:
             self._failures += 1
-            sign_expired = (bool(self._last_state and self._last_state.get("locating"))
-                            and time.monotonic() > self._sign_deadline)
-            if self._failures >= OFFLINE_AFTER_FAILURES or self._last_state is None or force or sign_expired:
+            if self._failures >= OFFLINE_AFTER_FAILURES or self._last_state is None or force:
                 self._ip = None
                 self._location = None
                 self._emit(make_state(), force)
             return
-        ip, quick = result
         self._failures = 0
-        if self._voter is None:
-            self._ip, self._location = ip, quick
-            self._emit(make_state(ip, quick), force)
-            return
-        if force:
-            self._voter.forget(ip)
-        decided = self._voter.cached(ip)
-        if decided is None:
-            # a new IP: show the "deciding" sign at once, the flag follows when the databases agree
-            self._ip, self._location = ip, None
-            self._emit(make_state(ip, None, locating=True), force)
-            decided = self._voter.decide(ip, quick)
-        self._ip, self._location = ip, decided
-        self._emit(make_state(ip, decided), force)
+        if force or ip != self._ip or self._location is None:
+            self._location = self._lookup(ip)
+            self._ip = ip
+        self._emit(make_state(ip, self._location), force)
 
     def _emit(self, state, force=False):
         if force or state != self._last_state:
@@ -828,10 +445,6 @@ class IPMonitor(threading.Thread):
                 last_sig = sig
                 t = time.monotonic()
                 extra = [t + d for d in self.CHANGE_RECHECKS]
-                self._burst = True
-                # the old flag belongs to the old network: take it away now, the new one follows
-                self._sign_deadline = t + self.SIGN_PATIENCE
-                self._emit(make_state(None, locating=True))
 
 
 # --------------------------------------------------------------------------

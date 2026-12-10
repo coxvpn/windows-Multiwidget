@@ -602,11 +602,6 @@ class CombinedLookupTests(unittest.TestCase):
         mon.poll_once()
         self.assertEqual(states[-1]["ip"], "5.6.7.8")
 
-    def test_parallel_ip_fallback_takes_first_good_answer(self):
-        http = FakeHttp({"https://b": FakeResponse(text="9.9.9.9")})
-        self.assertEqual(ipcore.fetch_public_ip_fast(http, ["https://a", "https://b"]), "9.9.9.9")
-        self.assertIsNone(ipcore.fetch_public_ip_fast(FakeHttp({}), ["https://a"]))
-
 
 class NetworkChangeTests(unittest.TestCase):
     def test_network_change_triggers_immediate_check(self):
@@ -628,34 +623,6 @@ class NetworkChangeTests(unittest.TestCase):
 
     def test_signature_is_comparable(self):
         self.assertEqual(ipcore.network_signature() == ipcore.network_signature(), True)
-
-
-class BackupSourceTests(unittest.TestCase):
-    IPAPI = {"status": "success", "query": "1.2.3.4", "country": "Iran", "countryCode": "IR", "city": "Tehran", "isp": "A"}
-    IPWHO = {"success": True, "ip": "5.6.7.8", "country": "Germany", "country_code": "DE", "city": "Berlin",
-             "connection": {"isp": "B"}}
-
-    def test_primary_only_one_request(self):
-        http = FakeHttp({ipcore.COMBINED_URL: FakeResponse(self.IPAPI)})
-        ip, loc = ipcore.CombinedLookup(http)()
-        self.assertEqual((ip, loc["code"]), ("1.2.3.4", "IR"))
-        self.assertEqual(len(http.calls), 1)
-
-    def test_backup_used_when_primary_fails_and_then_remembered(self):
-        http = FakeHttp({"https://ipwho.is/": FakeResponse(self.IPWHO)})
-        lookup = ipcore.CombinedLookup(http)
-        ip, loc = lookup()
-        self.assertEqual((ip, loc["code"]), ("5.6.7.8", "DE"))
-        http.calls.clear()
-        lookup()
-        self.assertEqual(http.calls, ["https://ipwho.is/"])     # now it goes straight to the one that works
-
-    def test_all_fail_returns_none(self):
-        self.assertIsNone(ipcore.CombinedLookup(FakeHttp({}))())
-
-    def test_bad_answer_is_not_accepted(self):
-        http = FakeHttp({ipcore.COMBINED_URL: FakeResponse({"status": "fail"})})
-        self.assertIsNone(ipcore.CombinedLookup(http)())
 
 
 class PingTests(unittest.TestCase):
@@ -685,181 +652,22 @@ class PingTests(unittest.TestCase):
         mon.poll_once()
         self.assertEqual(got, [30, ipcore.PING_TIMEOUT])
 
-    def test_new_settings_are_booleans(self):
+
+class OriginalStyleTests(unittest.TestCase):
+    def test_default_settings(self):
+        self.assertEqual(ipcore.DEFAULT_SETTINGS["interval"], 5)
         self.assertIs(ipcore.DEFAULT_SETTINGS["show_ping"], True)
-        self.assertIs(ipcore.DEFAULT_SETTINGS["notify_change"], True)
-        self.assertEqual(ipcore._validate("show_ping", "yes"), True)   # invalid -> default
-        self.assertEqual(ipcore._validate("notify_change", False), False)
+        self.assertNotIn("notify_change", ipcore.DEFAULT_SETTINGS)
 
+    def test_one_request_and_nothing_else(self):
+        data = {"status": "success", "query": "1.2.3.4", "country": "Iran", "countryCode": "IR", "city": "Tehran", "isp": "X"}
+        http = FakeHttp({ipcore.COMBINED_URL: FakeResponse(data)})
+        self.assertEqual(ipcore.fetch_ip_with_location(http)[0], "1.2.3.4")
+        self.assertEqual(len(http.calls), 1)
 
-class VotingTests(unittest.TestCase):
-    def info(self, code, country="", isp="X", source=None):
-        d = {"country": country, "code": code, "city": "", "isp": isp, "lat": None, "lon": None}
-        if source:
-            d["source"] = source
-        return d
-
-    def test_majority_wins_and_name_is_borrowed(self):
-        got = ipcore.decide_location([self.info("DE", "Germany"), self.info("NL"), self.info("NL")])
-        self.assertEqual(got["code"], "NL")
-        self.assertEqual(got["country"], "NL")           # no database gave a name: the code is shown
-        got = ipcore.decide_location([self.info("NL"), self.info("NL", "Netherlands"), self.info("DE", "Germany")])
-        self.assertEqual(got["country"], "Netherlands")
-
-    def test_tie_goes_to_the_first_asked(self):
-        got = ipcore.decide_location([self.info("DE", "Germany"), self.info("NL", "Netherlands")])
-        self.assertEqual(got["code"], "DE")
-
-    def test_iranian_operator_overrides_everything(self):
-        got = ipcore.decide_location([self.info("DE", "Germany"), self.info("DE", "Germany"),
-                                      self.info("DE", "Germany", isp="Irancell Telecom")])
-        self.assertEqual((got["code"], got["country"]), ("IR", "Iran"))
-
-    def test_nothing_usable(self):
-        self.assertIsNone(ipcore.decide_location([]))
-        self.assertEqual(ipcore.decide_location([{"country": "Iran", "code": ""}])["country"], "Iran")
-
-    def test_voter_asks_others_decides_and_caches(self):
-        http = FakeHttp({
-            "https://ipapi.co/9.9.9.9/json/": FakeResponse({"country_name": "Germany", "country_code": "DE", "org": "A"}),
-            "https://ipinfo.io/9.9.9.9/json": FakeResponse({"country": "DE", "org": "B"}),
-            "https://get.geojs.io/v1/ip/geo/9.9.9.9.json": FakeResponse({"country_code": "FR", "country": "France"}),
-        })
-        voter = ipcore.LocationVoter(http)
-        got = voter.decide("9.9.9.9", self.info("DE", "Germany", source="ipwho.is"))
-        self.assertEqual(got["code"], "DE")
-        self.assertEqual(voter.cached("9.9.9.9")["code"], "DE")
-        voter.forget("9.9.9.9")
-        self.assertIsNone(voter.cached("9.9.9.9"))
-
-    def test_voter_skips_the_database_that_gave_the_first_answer(self):
-        http = FakeHttp({"https://ipinfo.io/9.9.9.9/json": FakeResponse({"country": "DE"}),
-                         "https://get.geojs.io/v1/ip/geo/9.9.9.9.json": FakeResponse({"country_code": "DE"})})
-        ipcore.LocationVoter(http, wait=2).decide("9.9.9.9", self.info("DE", "Germany", source="ipapi.co"))
-        self.assertFalse(any("ipapi.co" in c for c in http.calls))
-
-    def test_voter_cache_expires(self):
-        now = [1000.0]
-        voter = ipcore.LocationVoter(FakeHttp({}), ttl=10, wait=1, clock=lambda: now[0])
-        voter.decide("1.2.3.4", self.info("DE", "Germany"))
-        self.assertIsNotNone(voter.cached("1.2.3.4"))
-        now[0] += 11
-        self.assertIsNone(voter.cached("1.2.3.4"))
-
-
-class LocatingStateTests(unittest.TestCase):
-    def make(self, quick, voter):
-        states = []
-        mon = ipcore.IPMonitor(states.append, lambda: 10, fetch_all=lambda: ("1.2.3.4", quick), voter=voter)
-        return mon, states
-
-    def test_new_ip_shows_the_sign_first_then_the_decided_flag(self):
-        class Voter:
-            def __init__(s): s.cache = {}
-            def cached(s, ip): return s.cache.get(ip)
-            def forget(s, ip): s.cache.pop(ip, None)
-            def decide(s, ip, quick):
-                s.cache[ip] = {"country": "Germany", "code": "DE", "city": "", "isp": ""}
-                return s.cache[ip]
-        mon, states = self.make({"country": "Iran", "code": "IR", "city": "", "isp": ""}, Voter())
-        mon.poll_once()
-        self.assertEqual(len(states), 2)
-        self.assertTrue(states[0]["locating"] and states[0]["code"] == "" and states[0]["ip"] == "1.2.3.4")
-        self.assertFalse(states[1]["locating"])
-        self.assertEqual(states[1]["code"], "DE")           # the vote beat the first answer
-        mon.poll_once()                                      # same IP again: no sign, no new vote
-        self.assertEqual(len(states), 2)
-
-    def test_without_voter_nothing_changes(self):
-        mon, states = self.make({"country": "Iran", "code": "IR", "city": "", "isp": ""}, None)
-        mon.poll_once()
-        self.assertEqual(len(states), 1)
-        self.assertFalse(states[0]["locating"])
-
-    def test_force_votes_again(self):
-        calls = []
-        class Voter:
-            cache = {}
-            def cached(s, ip): return s.cache.get(ip)
-            def forget(s, ip): s.cache.pop(ip, None)
-            def decide(s, ip, quick):
-                calls.append(ip)
-                s.cache[ip] = {"country": "Germany", "code": "DE", "city": "", "isp": ""}
-                return s.cache[ip]
-        mon, states = self.make({"country": "Germany", "code": "DE", "city": "", "isp": ""}, Voter())
-        mon.poll_once()
-        mon.poll_once(force=True)
-        self.assertEqual(len(calls), 2)
-
-
-class BurstAndSignTests(unittest.TestCase):
-    def quick(self, ip, code, country=""):
-        return lambda: (ip, {"country": country, "code": code, "city": "", "isp": "", "lat": None, "lon": None,
-                             "source": "ip-api.com"})
-
-    def selfs(self, ip, code):
-        return {"https://ipapi.co/json/": FakeResponse({"ip": ip, "country_code": code, "country_name": code}),
-                "https://ipinfo.io/json": FakeResponse({"ip": ip, "country": code}),
-                "https://get.geojs.io/v1/ip/geo.json": FakeResponse({"ip": ip, "country_code": code})}
-
-    def test_decide_all_one_round(self):
-        voter = ipcore.LocationVoter(FakeHttp(self.selfs("8.8.8.8", "DE")), wait=2)
-        ip, loc = voter.decide_all(self.quick("8.8.8.8", "DE", "Germany"))
-        self.assertEqual((ip, loc["code"], loc["country"]), ("8.8.8.8", "DE", "Germany"))
-        self.assertEqual(voter.cached("8.8.8.8")["code"], "DE")
-
-    def test_decide_all_ignores_answers_about_another_address(self):
-        http = FakeHttp({**self.selfs("7.7.7.7", "FR")})        # the VPN switched in between
-        voter = ipcore.LocationVoter(http, wait=2)
-        ip, loc = voter.decide_all(self.quick("8.8.8.8", "DE", "Germany"))
-        self.assertEqual((ip, loc["code"]), ("8.8.8.8", "DE"))
-
-    def test_decide_all_without_first_service(self):
-        voter = ipcore.LocationVoter(FakeHttp(self.selfs("8.8.8.8", "NL")), wait=2)
-        ip, loc = voter.decide_all(lambda: None)
-        self.assertEqual((ip, loc["code"]), ("8.8.8.8", "NL"))
-
-    def test_decide_all_nothing_answers(self):
-        self.assertIsNone(ipcore.LocationVoter(FakeHttp({}), wait=1).decide_all(lambda: None))
-
-    def test_iranian_operator_settles_a_burst(self):
-        http = FakeHttp({"https://ipinfo.io/json": FakeResponse({"ip": "5.5.5.5", "country": "DE", "org": "AS1 Irancell"})})
-        ip, loc = ipcore.LocationVoter(http, wait=2).decide_all(self.quick("5.5.5.5", "DE", "Germany"))
-        self.assertEqual(loc["code"], "IR")
-
-    def test_network_change_removes_the_old_flag_at_once(self):
-        states, sig = [], ["a"]
-        voter = ipcore.LocationVoter(FakeHttp(self.selfs("8.8.8.8", "DE")), wait=2)
-        mon = ipcore.IPMonitor(states.append, lambda: 1000, fetch_all=self.quick("8.8.8.8", "DE", "Germany"),
-                               voter=voter, signature_fn=lambda: sig[0])
-        mon.TICK = 0.05
-        mon.CHANGE_RECHECKS = (0,)
-        mon.BURST_GAP = 0
-        mon.start()
-        try:
-            time.sleep(0.5)
-            self.assertEqual(states[-1]["code"], "DE")
-            sig[0] = "b"                                   # the VPN was switched
-            time.sleep(0.6)
-            codes = [(s["locating"], s["code"]) for s in states]
-            self.assertIn((True, ""), codes)               # the sign came first ...
-            self.assertEqual(states[-1]["code"], "DE")     # ... then the flag again
-            self.assertGreater(codes.index((True, "")), 0)
-        finally:
-            mon.stop()
-            mon.join(2)
-
-    def test_burst_is_used_once_and_then_normal_path(self):
-        voter = ipcore.LocationVoter(FakeHttp(self.selfs("8.8.8.8", "DE")), wait=2)
-        calls = []
-        orig = voter.decide_all
-        voter.decide_all = lambda fn: calls.append(1) or orig(fn)
-        states = []
-        mon = ipcore.IPMonitor(states.append, lambda: 10, fetch_all=self.quick("8.8.8.8", "DE", "Germany"), voter=voter)
-        mon.poll_once()
-        mon.poll_once()
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(states[-1]["code"], "DE")
+    def test_no_state_has_a_waiting_flag(self):
+        self.assertNotIn("locating", ipcore.make_state("1.2.3.4", {"country": "X", "code": "XX"}))
+        self.assertNotIn("locating", ipcore.make_state())
 
 
 if __name__ == "__main__":

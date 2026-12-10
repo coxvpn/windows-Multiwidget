@@ -37,7 +37,6 @@ IMG_DIR = resource_path(os.path.join("assets", "images"))
 FLAG_DIR = os.path.join(IMG_DIR, "flags")
 GLOBE_ICON = os.path.join(IMG_DIR, "globe.png")          # checking / unknown country
 OFFLINE_ICON = os.path.join(IMG_DIR, "no_internet.png")  # no connection
-PIRATE_ICON = os.path.join(IMG_DIR, "pirate_flag.png")   # a new IP: the country is still being decided
 ICON_FILE = os.path.join(IMG_DIR, "icon.ico")
 
 FLAG_SIZE = 56
@@ -321,9 +320,6 @@ class App:
         self.rate = ipcore.load_cached_rate()   # dollar rate as digits: the saved one until a new one is read
         self._city_dlg = None
         self.ping = None             # milliseconds, ipcore.PING_TIMEOUT, or None before the first reading
-        self._known_ip = None        # the last IP we saw online (to tell when it changes)
-        self._known_country = ""
-        self._known_code = ""
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -353,10 +349,8 @@ class App:
         self.monitor = IPMonitor(
             on_update=lambda state: self.post("data", state),
             interval_fn=lambda: self.settings.get("interval"),
-            fetch_all=ipcore.CombinedLookup(),                 # one request, like the original (+ backup services)
-            fetch_ip=ipcore.fetch_public_ip_fast,              # fallback: all sources at once
+            fetch_all=ipcore.fetch_ip_with_location,           # one request, like the original program
             signature_fn=ipcore.network_signature,             # VPN / proxy switched -> check at once
-            voter=ipcore.LocationVoter(),                      # country by vote, like the Android app
         )
         self.monitor.start()
         self.weather_monitor = ipcore.WeatherMonitor(
@@ -551,7 +545,6 @@ class App:
         self.usage_var = tk.BooleanVar(value=self.settings.get("show_usage"))
         self.rate_var = tk.BooleanVar(value=self.settings.get("show_rate"))
         self.ping_var = tk.BooleanVar(value=self.settings.get("show_ping"))
-        self.notify_var = tk.BooleanVar(value=self.settings.get("notify_change"))
         self.strip_var = tk.BooleanVar(value=self.settings.get("show_strip"))
         self.embed_var = tk.BooleanVar(value=self.settings.get("strip_embed"))
         self.pin_var = tk.BooleanVar(value=self.pinned)
@@ -573,8 +566,6 @@ class App:
                                   command=lambda: self._toggle_option("show_rate", self.rate_var))
         self.menu.add_checkbutton(label="Bar: show ping", variable=self.ping_var,
                                   command=lambda: self._toggle_option("show_ping", self.ping_var))
-        self.menu.add_checkbutton(label="Notify when the IP changes", variable=self.notify_var,
-                                  command=lambda: self._toggle_option("notify_change", self.notify_var))
         self.menu.add_checkbutton(label="Show bar beside the clock", variable=self.strip_var,
                                   command=lambda: self._toggle_option("show_strip", self.strip_var))
         if ipcore.IS_WINDOWS:
@@ -733,7 +724,7 @@ class App:
         """Flips one of the on/off choices (used by the tray menu)."""
         var = {"show_weather": self.weather_var, "show_speed": self.speed_var,
                "show_usage": self.usage_var, "show_rate": self.rate_var,
-               "show_ping": self.ping_var, "notify_change": self.notify_var,
+               "show_ping": self.ping_var,
                "show_strip": self.strip_var, "strip_embed": self.embed_var}.get(key)
         if var is None:
             return
@@ -1216,9 +1207,6 @@ class App:
         if self.checking:
             country, ip, detail = "Checking...", "", ""
             image = load_icon(GLOBE_ICON)
-        elif state.get("locating"):
-            country, ip, detail = "Checking location...", state["ip"], ""
-            image = load_icon(PIRATE_ICON)       # the sign: wait, the real flag is coming
         elif not state["online"]:
             country, ip, detail = "No Internet", "", ""
             image = load_icon(OFFLINE_ICON)
@@ -1243,34 +1231,6 @@ class App:
         self._refresh_strip()
         if self._is_visible() and not self.pinned:
             self._place_window()  # the height may have changed
-
-    def _notify_change(self, state):
-        """A notification when the IP changes (and a stronger one when the country changes)."""
-        if not state.get("online") or not state.get("ip") or state.get("locating"):
-            return              # offline for a moment, or the country is not decided yet
-        old_ip, old_country, old_code = self._known_ip, self._known_country, self._known_code
-        self._known_ip = state["ip"]
-        self._known_country = state.get("country") or old_country
-        self._known_code = state.get("code") or old_code
-        if old_ip is None or old_ip == state["ip"]:
-            return              # the first reading, or nothing changed
-        self.ping_monitor.refresh()      # the route changed: measure again at once
-        if not self.settings.get("notify_change"):
-            return
-        new_country = state.get("country") or ""
-        country_changed = bool(old_code and state.get("code") and old_code != state["code"])
-        if country_changed:
-            title = "Country changed"
-            body = f"{old_country or old_code} \u2192 {new_country or state['code']}\n{state['ip']}"
-        else:
-            title = "IP changed"
-            body = f"{state['ip']}" + (f"  ({new_country})" if new_country else "")
-        self._flash("IP changed!")
-        if self.tray:
-            try:
-                self.tray.notify(body, title)
-            except Exception:
-                ipcore.log.exception("Could not show the notification")
 
     def copy_ip(self):
         ip = self.state.get("ip")
@@ -1314,8 +1274,6 @@ class App:
                      checked=lambda item: bool(self.settings.get("show_rate"))),
             MenuItem("Bar: show ping", lambda icon, item: self.post("opt", "show_ping"),
                      checked=lambda item: bool(self.settings.get("show_ping"))),
-            MenuItem("Notify when the IP changes", lambda icon, item: self.post("opt", "notify_change"),
-                     checked=lambda item: bool(self.settings.get("notify_change"))),
             MenuItem("Choose city for weather...", lambda icon, item: self.post("city")),
             MenuItem("Detect my city automatically", lambda icon, item: self.post("detect")),
             MenuItem("Check for updates", lambda icon, item: self.post("about", True)),
@@ -1397,7 +1355,6 @@ class App:
             self.state, self.checking = payload, False
             self._render()
             self._auto_city(payload)
-            self._notify_change(payload)
         elif kind == "ping":
             self.ping = payload
             self._refresh_info()
