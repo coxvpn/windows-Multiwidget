@@ -213,13 +213,14 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(looked, ["1.1.1.1", "1.1.1.1"])
         self.assertFalse(seen[0]["located"])
 
-    def test_one_failed_check_does_not_show_offline(self):
+    def test_one_failed_check_replaces_the_old_flag_at_once(self):
         mon, seen, _ = self.make(["1.1.1.1", None, "1.1.1.1"], self.LOC)
         for _ in range(3):
             mon.poll_once()
-        self.assertEqual([s["online"] for s in seen], [True])
+        self.assertEqual([s["online"] for s in seen], [True, False, True])
+        self.assertEqual(seen[1]["code"], "")        # no stale flag while there is no answer
 
-    def test_two_failed_checks_show_offline(self):
+    def test_repeated_failures_stay_offline(self):
         mon, seen, _ = self.make(["1.1.1.1", None, None], self.LOC)
         for _ in range(3):
             mon.poll_once()
@@ -669,6 +670,17 @@ class OriginalStyleTests(unittest.TestCase):
         self.assertNotIn("locating", ipcore.make_state("1.2.3.4", {"country": "X", "code": "XX"}))
         self.assertNotIn("locating", ipcore.make_state())
 
+
+
+class FastBackupTests(unittest.TestCase):
+    def test_timeout_is_passed_to_every_request(self):
+        seen = []
+        class Http:
+            def get(self, url, timeout=None, headers=None):
+                seen.append(timeout)
+                raise ConnectionError("offline")
+        self.assertIsNone(ipcore.fetch_public_ip(Http(), ipcore.IP_ENDPOINTS[1:], timeout=3))
+        self.assertEqual(seen, [3, 3, 3])
 
 if __name__ == "__main__":
     unittest.main()

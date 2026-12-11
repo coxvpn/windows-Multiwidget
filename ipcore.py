@@ -27,7 +27,7 @@ LEGACY_STARTUP_NAMES = ("MyIP Widget", "Mostafa-IP-Widget")  # older versions us
 APP_DIR_NAME = "MyIPWidget"
 REQUEST_TIMEOUT = 6
 FAST_TIMEOUT = (3, 4)  # (connect, read) for the quick one-request IP check
-OFFLINE_AFTER_FAILURES = 2  # consecutive failed checks before showing "No Internet"
+OFFLINE_AFTER_FAILURES = 1  # failed checks before "No Internet" replaces the last flag (never keep a stale flag)
 
 HEADERS = {"User-Agent": f"Mostafa-MultiWidget/{__version__}", "Connection": "close"}  # no kept-open sockets
 
@@ -190,11 +190,11 @@ def _parse_ip(text):
     return str(ipaddress.ip_address(text))  # raises ValueError if not an IP
 
 
-def fetch_public_ip(http=requests, endpoints=None):
+def fetch_public_ip(http=requests, endpoints=None, timeout=REQUEST_TIMEOUT):
     """Return the current public IP as a string, or None if it cannot be found."""
     for url in endpoints or IP_ENDPOINTS:
         try:
-            resp = http.get(url, timeout=REQUEST_TIMEOUT, headers=HEADERS)
+            resp = http.get(url, timeout=timeout, headers=HEADERS)
             resp.raise_for_status()
             if "json" in url:
                 data = resp.json()
